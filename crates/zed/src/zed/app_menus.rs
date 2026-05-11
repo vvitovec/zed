@@ -289,6 +289,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Minimize", super::Minimize),
                 MenuItem::action("Zoom", super::Zoom),
+                MenuItem::action("Toggle Full Screen", super::ToggleFullScreen),
                 MenuItem::separator(),
             ],
         },

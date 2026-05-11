@@ -9,7 +9,8 @@ use anyhow::Result;
 use block::ConcreteBlock;
 use cocoa::{
     appkit::{
-        NSAppKitVersionNumber, NSAppKitVersionNumber12_0, NSApplication, NSBackingStoreBuffered,
+        NSAppKitVersionNumber, NSAppKitVersionNumber12_0, NSApplication,
+        NSApplicationPresentationOptions, NSAutoresizingMaskOptions, NSBackingStoreBuffered,
         NSColor, NSEvent, NSEventModifierFlags, NSFilenamesPboardType, NSPasteboard, NSScreen,
         NSView, NSViewHeightSizable, NSViewWidthSizable, NSVisualEffectMaterial,
         NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton,
@@ -27,11 +28,11 @@ use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalPaths,
     FileDropEvent, ForegroundExecutor, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams, point,
-    px, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NotchTopStrip, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
+    WindowParams, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -39,7 +40,7 @@ use image::RgbaImage;
 use core_foundation::base::{CFRelease, CFTypeRef};
 use core_foundation_sys::base::CFEqual;
 use core_foundation_sys::number::{CFBooleanGetValue, CFBooleanRef};
-use core_graphics::display::{CGDirectDisplayID, CGPoint, CGRect};
+use core_graphics::display::{CGDirectDisplayID, CGDisplay, CGPoint, CGRect};
 use ctor::ctor;
 use futures::channel::oneshot;
 use objc::{
@@ -98,6 +99,8 @@ const NSTrackingInVisibleRect: NSUInteger = 0x200;
 const NSWindowAnimationBehaviorUtilityWindow: NSInteger = 4;
 #[allow(non_upper_case_globals)]
 const NSViewLayerContentsRedrawDuringViewResize: NSInteger = 2;
+const NOTCH_FULLSCREEN_BOTTOM_BLEED: f64 = 32.;
+const MIN_NOTCH_STRIP_SIDE_WIDTH: f64 = 160.;
 // https://developer.apple.com/documentation/appkit/nsdragoperation
 type NSDragOperation = NSUInteger;
 #[allow(non_upper_case_globals)]
@@ -109,6 +112,93 @@ pub enum UserTabbingPreference {
     Never,
     Always,
     InFullScreen,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct NSEdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+#[derive(Clone, Copy)]
+struct NotchFullscreenGeometry {
+    screen_frame: NSRect,
+    left_width: f64,
+    notch_gap_width: f64,
+    right_width: f64,
+    top_strip_height: f64,
+}
+
+impl NotchFullscreenGeometry {
+    fn content_size(&self) -> Size<Pixels> {
+        size(
+            px(self.screen_frame.size.width as f32),
+            px(self.screen_frame.size.height as f32),
+        )
+    }
+
+    fn notch_top_strip(&self) -> NotchTopStrip {
+        NotchTopStrip {
+            height: px(self.top_strip_height as f32),
+            left_width: px(self.left_width as f32),
+            notch_gap_width: px(self.notch_gap_width as f32),
+            right_width: px(self.right_width as f32),
+        }
+    }
+}
+
+struct CustomNotchFullscreen {
+    restore: NotchFullscreenRestoreState,
+    geometry: NotchFullscreenGeometry,
+}
+
+struct EnterCustomNotchFullscreenEffect {
+    window: id,
+    content_view: id,
+    native_view: id,
+    geometry: NotchFullscreenGeometry,
+}
+
+struct ExitCustomNotchFullscreenEffect {
+    window: id,
+    content_view: id,
+    native_view: id,
+    restore: NotchFullscreenRestoreState,
+}
+
+struct NotchFullscreenRestoreState {
+    window_frame: NSRect,
+    style_mask: NSWindowStyleMask,
+    collection_behavior: NSWindowCollectionBehavior,
+    presentation_options: NSApplicationPresentationOptions,
+    content_view_frame: NSRect,
+    native_view_frame: NSRect,
+    native_view_autoresizing_mask: NSAutoresizingMaskOptions,
+    traffic_light_hidden: [BOOL; 3],
+    alpha_value: f64,
+    opaque: BOOL,
+    has_shadow: BOOL,
+    background_color: id,
+    titlebar_appears_transparent: BOOL,
+    title_visibility: NSWindowTitleVisibility,
+    content_view_wants_layer: BOOL,
+    content_view_corner_radius: Option<f64>,
+    native_view_wants_layer: BOOL,
+    native_view_corner_radius: Option<f64>,
+}
+
+impl Drop for NotchFullscreenRestoreState {
+    fn drop(&mut self) {
+        if !self.background_color.is_null() {
+            unsafe {
+                let _: () = msg_send![self.background_color, release];
+            }
+            self.background_color = nil;
+        }
+    }
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -408,6 +498,16 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
             window_should_close as extern "C" fn(&Object, Sel, id) -> BOOL,
         );
 
+        decl.add_method(
+            sel!(toggleFullScreen:),
+            toggle_fullscreen as extern "C" fn(&Object, Sel, id),
+        );
+        decl.add_method(sel!(zoom:), zoom_window as extern "C" fn(&Object, Sel, id));
+        decl.add_method(
+            sel!(performZoom:),
+            perform_zoom_window as extern "C" fn(&Object, Sel, id),
+        );
+
         decl.add_method(sel!(close), close_window as extern "C" fn(&Object, Sel));
 
         decl.add_method(
@@ -497,6 +597,7 @@ struct MacWindowState {
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
+    custom_notch_fullscreen: Option<CustomNotchFullscreen>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
     select_next_tab_callback: Option<Box<dyn FnMut()>>,
@@ -584,6 +685,80 @@ impl MacWindowState {
         self.display_link = None;
     }
 
+    fn prepare_enter_custom_notch_fullscreen(
+        &mut self,
+    ) -> Option<EnterCustomNotchFullscreenEffect> {
+        if self.custom_notch_fullscreen.is_some() || self.is_native_fullscreen() {
+            return None;
+        }
+
+        let screen = unsafe { NSWindow::screen(self.native_window) };
+        let Some(geometry) = (unsafe { notch_fullscreen_geometry_for_screen(screen) }) else {
+            return None;
+        };
+
+        self.fullscreen_restore_bounds = self.bounds();
+
+        unsafe {
+            let window = self.native_window;
+            let app = NSApplication::sharedApplication(nil);
+            let content_view = window.contentView();
+            let native_view = self.native_view.as_ptr() as id;
+            let background_color = window.backgroundColor();
+            if !background_color.is_null() {
+                let _: id = msg_send![background_color, retain];
+            }
+
+            let restore = NotchFullscreenRestoreState {
+                window_frame: NSWindow::frame(window),
+                style_mask: window.styleMask(),
+                collection_behavior: window.collectionBehavior(),
+                presentation_options: app.presentationOptions_(),
+                content_view_frame: NSView::frame(content_view),
+                native_view_frame: NSView::frame(native_view),
+                native_view_autoresizing_mask: msg_send![native_view, autoresizingMask],
+                traffic_light_hidden: traffic_light_hidden_states(window),
+                alpha_value: window.alphaValue(),
+                opaque: msg_send![window, isOpaque],
+                has_shadow: window.hasShadow(),
+                background_color,
+                titlebar_appears_transparent: msg_send![window, titlebarAppearsTransparent],
+                title_visibility: msg_send![window, titleVisibility],
+                content_view_wants_layer: content_view.wantsLayer(),
+                content_view_corner_radius: layer_corner_radius(content_view.layer()),
+                native_view_wants_layer: native_view.wantsLayer(),
+                native_view_corner_radius: layer_corner_radius(native_view.layer()),
+            };
+
+            self.custom_notch_fullscreen = Some(CustomNotchFullscreen { restore, geometry });
+            Some(EnterCustomNotchFullscreenEffect {
+                window,
+                content_view,
+                native_view,
+                geometry,
+            })
+        }
+    }
+
+    fn prepare_exit_custom_notch_fullscreen(&mut self) -> Option<ExitCustomNotchFullscreenEffect> {
+        let Some(custom_fullscreen) = self.custom_notch_fullscreen.take() else {
+            return None;
+        };
+
+        let restore = custom_fullscreen.restore;
+        unsafe {
+            let window = self.native_window;
+            let content_view = window.contentView();
+            let native_view = self.native_view.as_ptr() as id;
+            Some(ExitCustomNotchFullscreenEffect {
+                window,
+                content_view,
+                native_view,
+                restore,
+            })
+        }
+    }
+
     fn is_maximized(&self) -> bool {
         fn rect_to_size(rect: NSRect) -> Size<Pixels> {
             let NSSize { width, height } = rect.size;
@@ -597,14 +772,25 @@ impl MacWindowState {
         }
     }
 
-    fn is_fullscreen(&self) -> bool {
+    fn is_native_fullscreen(&self) -> bool {
         unsafe {
             let style_mask = self.native_window.styleMask();
             style_mask.contains(NSWindowStyleMask::NSFullScreenWindowMask)
         }
     }
 
+    fn is_fullscreen(&self) -> bool {
+        self.custom_notch_fullscreen.is_some() || self.is_native_fullscreen()
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
+        if let Some(custom_fullscreen) = &self.custom_notch_fullscreen {
+            return Bounds::new(
+                point(px(0.), px(0.)),
+                custom_fullscreen.geometry.content_size(),
+            );
+        }
+
         let mut window_frame = unsafe { NSWindow::frame(self.native_window) };
         let screen = unsafe { NSWindow::screen(self.native_window) };
         if screen == nil {
@@ -629,6 +815,10 @@ impl MacWindowState {
     }
 
     fn content_size(&self) -> Size<Pixels> {
+        if let Some(custom_fullscreen) = &self.custom_notch_fullscreen {
+            return custom_fullscreen.geometry.content_size();
+        }
+
         let NSSize { width, height, .. } =
             unsafe { NSView::frame(self.native_window.contentView()) }.size;
         size(px(width as f32), px(height as f32))
@@ -652,6 +842,93 @@ impl MacWindowState {
         } else {
             WindowBounds::Windowed(self.bounds())
         }
+    }
+
+    fn notch_top_strip(&self) -> Option<NotchTopStrip> {
+        self.custom_notch_fullscreen
+            .as_ref()
+            .map(|fullscreen| fullscreen.geometry.notch_top_strip())
+    }
+}
+
+unsafe fn apply_enter_custom_notch_fullscreen(effect: EnterCustomNotchFullscreenEffect) {
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        let window = effect.window;
+        let content_view = effect.content_view;
+        let native_view = effect.native_view;
+        let geometry = effect.geometry;
+
+        window.setStyleMask_(NSWindowStyleMask::NSBorderlessWindowMask);
+        window.setCollectionBehavior_(
+            window.collectionBehavior()
+                | NSWindowCollectionBehavior::NSWindowCollectionBehaviorCanJoinAllSpaces,
+        );
+        window.setTitleVisibility_(NSWindowTitleVisibility::NSWindowTitleHidden);
+        window.setTitlebarAppearsTransparent_(YES);
+        window.setOpaque_(YES);
+        window.setAlphaValue_(1.);
+        window.setHasShadow_(NO);
+        set_layer_corner_radius(content_view.layer(), 0.);
+        set_layer_corner_radius(native_view.layer(), 0.);
+        hide_traffic_lights(window);
+
+        let mut target_frame = geometry.screen_frame;
+        target_frame.origin.y -= NOTCH_FULLSCREEN_BOTTOM_BLEED;
+        target_frame.size.height += NOTCH_FULLSCREEN_BOTTOM_BLEED;
+        window.setFrame_display_animate_(target_frame, YES, NO);
+
+        let visible_content_frame = NSRect::new(
+            NSPoint::new(0., NOTCH_FULLSCREEN_BOTTOM_BLEED),
+            geometry.screen_frame.size,
+        );
+        let _: () = msg_send![native_view, setFrame: visible_content_frame];
+        native_view.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable);
+        window.makeKeyAndOrderFront_(nil);
+
+        let fullscreen_options = app.presentationOptions_()
+            | NSApplicationPresentationOptions::NSApplicationPresentationFullScreen
+            | NSApplicationPresentationOptions::NSApplicationPresentationHideDock
+            | NSApplicationPresentationOptions::NSApplicationPresentationHideMenuBar;
+        let _: BOOL = app.setPresentationOptions_(fullscreen_options);
+    }
+}
+
+unsafe fn apply_exit_custom_notch_fullscreen(effect: ExitCustomNotchFullscreenEffect) {
+    let restore = effect.restore;
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        let window = effect.window;
+        let content_view = effect.content_view;
+        let native_view = effect.native_view;
+
+        let _: BOOL = app.setPresentationOptions_(restore.presentation_options);
+        window.setStyleMask_(restore.style_mask);
+        window.setCollectionBehavior_(restore.collection_behavior);
+        window.setTitleVisibility_(restore.title_visibility);
+        window.setTitlebarAppearsTransparent_(restore.titlebar_appears_transparent);
+        window.setOpaque_(restore.opaque);
+        window.setAlphaValue_(restore.alpha_value);
+        window.setHasShadow_(restore.has_shadow);
+        if !restore.background_color.is_null() {
+            window.setBackgroundColor_(restore.background_color);
+        }
+
+        content_view.setWantsLayer(restore.content_view_wants_layer);
+        native_view.setWantsLayer(restore.native_view_wants_layer);
+        if let Some(radius) = restore.content_view_corner_radius {
+            set_layer_corner_radius(content_view.layer(), radius);
+        }
+        if let Some(radius) = restore.native_view_corner_radius {
+            set_layer_corner_radius(native_view.layer(), radius);
+        }
+
+        window.setFrame_display_animate_(restore.window_frame, YES, NO);
+        let _: () = msg_send![content_view, setFrame: restore.content_view_frame];
+        let _: () = msg_send![native_view, setFrame: restore.native_view_frame];
+        native_view.setAutoresizingMask_(restore.native_view_autoresizing_mask);
+        restore_traffic_lights(window, restore.traffic_light_hidden);
+        window.invalidateShadow();
     }
 }
 
@@ -712,6 +989,7 @@ impl MacWindow {
                     | NSWindowStyleMask::NSFullSizeContentViewWindowMask;
             }
 
+            let is_normal_window = kind == WindowKind::Normal;
             let native_window: id = match kind {
                 WindowKind::Normal => {
                     msg_send![WINDOW_CLASS, alloc]
@@ -770,6 +1048,12 @@ impl MacWindow {
                 target_screen,
             );
             assert!(!native_window.is_null());
+            if is_normal_window {
+                native_window.setCollectionBehavior_(
+                    native_window.collectionBehavior()
+                        | NSWindowCollectionBehavior::NSWindowCollectionBehaviorFullScreenPrimary,
+                );
+            }
             let () = msg_send![
                 native_window,
                 registerForDraggedTypes:
@@ -826,6 +1110,7 @@ impl MacWindow {
                 external_files_dragged: false,
                 first_mouse: false,
                 fullscreen_restore_bounds: Bounds::default(),
+                custom_notch_fullscreen: None,
                 move_tab_to_new_window_callback: None,
                 merge_all_windows_callback: None,
                 select_next_tab_callback: None,
@@ -1066,6 +1351,13 @@ impl MacWindow {
 
 impl Drop for MacWindow {
     fn drop(&mut self) {
+        let exit_effect = self.0.lock().prepare_exit_custom_notch_fullscreen();
+        if let Some(effect) = exit_effect {
+            unsafe {
+                apply_exit_custom_notch_fullscreen(effect);
+            }
+        }
+
         let mut this = self.0.lock();
         this.renderer.destroy();
         let window = this.native_window;
@@ -1097,6 +1389,146 @@ impl Drop for MacWindow {
 fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
     if !closed.load(Ordering::Acquire) {
         f();
+    }
+}
+
+unsafe fn notch_fullscreen_geometry_for_screen(screen: id) -> Option<NotchFullscreenGeometry> {
+    if screen.is_null() {
+        return None;
+    }
+
+    unsafe {
+        let has_safe_area: BOOL = msg_send![screen, respondsToSelector: sel!(safeAreaInsets)];
+        let has_left_area: BOOL = msg_send![screen, respondsToSelector: sel!(auxiliaryTopLeftArea)];
+        let has_right_area: BOOL =
+            msg_send![screen, respondsToSelector: sel!(auxiliaryTopRightArea)];
+        if has_safe_area != YES || has_left_area != YES || has_right_area != YES {
+            return None;
+        }
+
+        let display_id = display_id_for_screen(screen);
+        if !CGDisplay::new(display_id).is_builtin() {
+            return None;
+        }
+
+        let screen_frame = NSScreen::frame(screen);
+        let safe_area_insets: NSEdgeInsets = msg_send![screen, safeAreaInsets];
+        let auxiliary_top_left_area: NSRect = msg_send![screen, auxiliaryTopLeftArea];
+        let auxiliary_top_right_area: NSRect = msg_send![screen, auxiliaryTopRightArea];
+
+        let left_max_x = auxiliary_top_left_area.origin.x + auxiliary_top_left_area.size.width;
+        let right_min_x = auxiliary_top_right_area.origin.x;
+        let screen_min_x = screen_frame.origin.x;
+        let screen_max_x = screen_frame.origin.x + screen_frame.size.width;
+
+        let left_width = (left_max_x - screen_min_x).max(0.);
+        let notch_gap_width = (right_min_x - left_max_x).max(0.);
+        let right_width = (screen_max_x - right_min_x).max(0.);
+        let top_strip_height = safe_area_insets
+            .top
+            .max(auxiliary_top_left_area.size.height)
+            .max(auxiliary_top_right_area.size.height);
+
+        if safe_area_insets.top <= 0.
+            || top_strip_height <= 0.
+            || notch_gap_width <= 0.
+            || left_width < MIN_NOTCH_STRIP_SIDE_WIDTH
+            || right_width < MIN_NOTCH_STRIP_SIDE_WIDTH
+        {
+            return None;
+        }
+
+        Some(NotchFullscreenGeometry {
+            screen_frame,
+            left_width,
+            notch_gap_width,
+            right_width,
+            top_strip_height,
+        })
+    }
+}
+
+unsafe fn standard_window_buttons(window: id) -> [id; 3] {
+    unsafe {
+        [
+            msg_send![
+                window,
+                standardWindowButton: NSWindowButton::NSWindowCloseButton
+            ],
+            msg_send![
+                window,
+                standardWindowButton: NSWindowButton::NSWindowMiniaturizeButton
+            ],
+            msg_send![
+                window,
+                standardWindowButton: NSWindowButton::NSWindowZoomButton
+            ],
+        ]
+    }
+}
+
+unsafe fn traffic_light_hidden_states(window: id) -> [BOOL; 3] {
+    unsafe {
+        standard_window_buttons(window).map(|button| {
+            if button.is_null() {
+                YES
+            } else {
+                msg_send![button, isHidden]
+            }
+        })
+    }
+}
+
+unsafe fn hide_traffic_lights(window: id) {
+    unsafe {
+        for button in standard_window_buttons(window) {
+            if !button.is_null() {
+                let _: () = msg_send![button, setHidden: YES];
+            }
+        }
+    }
+}
+
+unsafe fn restore_traffic_lights(window: id, hidden_states: [BOOL; 3]) {
+    unsafe {
+        for (button, hidden) in standard_window_buttons(window)
+            .into_iter()
+            .zip(hidden_states)
+        {
+            if !button.is_null() {
+                let _: () = msg_send![button, setHidden: hidden];
+            }
+        }
+    }
+}
+
+unsafe fn sender_is_zoom_button(window: &Object, sender: id) -> bool {
+    if sender.is_null() {
+        return false;
+    }
+
+    unsafe {
+        let zoom_button: id = msg_send![
+            window,
+            standardWindowButton: NSWindowButton::NSWindowZoomButton
+        ];
+        !zoom_button.is_null() && sender == zoom_button
+    }
+}
+
+unsafe fn layer_corner_radius(layer: id) -> Option<f64> {
+    if layer.is_null() {
+        None
+    } else {
+        unsafe { Some(msg_send![layer, cornerRadius]) }
+    }
+}
+
+unsafe fn set_layer_corner_radius(layer: id, radius: f64) {
+    if !layer.is_null() {
+        unsafe {
+            let _: () = msg_send![layer, setCornerRadius: radius];
+        }
     }
 }
 
@@ -1540,21 +1972,18 @@ impl PlatformWindow for MacWindow {
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
-                    window.toggleFullScreen_(nil);
+                    let _: () = msg_send![window, toggleFullScreen: nil];
                 })
             })
             .detach();
     }
 
     fn is_fullscreen(&self) -> bool {
-        let this = self.0.lock();
-        let window = this.native_window;
+        self.0.lock().is_fullscreen()
+    }
 
-        unsafe {
-            window
-                .styleMask()
-                .contains(NSWindowStyleMask::NSFullScreenWindowMask)
-        }
+    fn notch_top_strip(&self) -> Option<NotchTopStrip> {
+        self.0.lock().notch_top_strip()
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -2415,14 +2844,71 @@ extern "C" fn window_should_close(this: &Object, _: Sel, _: id) -> BOOL {
     }
 }
 
+extern "C" fn toggle_fullscreen(this: &Object, _: Sel, sender: id) {
+    let window_state = unsafe { get_window_state(this) };
+    let custom_fullscreen_effect = {
+        let mut lock = window_state.as_ref().lock();
+        if let Some(effect) = lock.prepare_exit_custom_notch_fullscreen() {
+            Some(Err(effect))
+        } else {
+            lock.prepare_enter_custom_notch_fullscreen().map(Ok)
+        }
+    };
+
+    if let Some(effect) = custom_fullscreen_effect {
+        match effect {
+            Ok(effect) => unsafe {
+                apply_enter_custom_notch_fullscreen(effect);
+            },
+            Err(effect) => {
+                unsafe {
+                    apply_exit_custom_notch_fullscreen(effect);
+                }
+                window_state.lock().move_traffic_light();
+            }
+        }
+        update_window_scale_factor(&window_state);
+        return;
+    }
+
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSWindow)), toggleFullScreen: sender];
+    }
+}
+
+extern "C" fn zoom_window(this: &Object, _: Sel, sender: id) {
+    if unsafe { sender_is_zoom_button(this, sender) } {
+        toggle_fullscreen(this, sel!(toggleFullScreen:), sender);
+    } else {
+        unsafe {
+            let _: () = msg_send![super(this, class!(NSWindow)), zoom: sender];
+        }
+    }
+}
+
+extern "C" fn perform_zoom_window(this: &Object, _: Sel, sender: id) {
+    if unsafe { sender_is_zoom_button(this, sender) } {
+        toggle_fullscreen(this, sel!(toggleFullScreen:), sender);
+    } else {
+        unsafe {
+            let _: () = msg_send![super(this, class!(NSWindow)), performZoom: sender];
+        }
+    }
+}
+
 extern "C" fn close_window(this: &Object, _: Sel) {
     unsafe {
-        let close_callback = {
+        let (exit_effect, close_callback) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
+            let exit_effect = lock.prepare_exit_custom_notch_fullscreen();
             lock.closed.store(true, Ordering::Release);
-            lock.close_callback.take()
+            (exit_effect, lock.close_callback.take())
         };
+
+        if let Some(effect) = exit_effect {
+            apply_exit_custom_notch_fullscreen(effect);
+        }
 
         if let Some(callback) = close_callback {
             callback();

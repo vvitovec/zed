@@ -17,7 +17,10 @@ pub const TRAFFIC_LIGHT_PADDING: f32 = 71.;
 /// On other platforms, it scales with the window's rem size (1.75x) with a minimum of 34px.
 #[cfg(not(target_os = "windows"))]
 pub fn platform_title_bar_height(window: &Window) -> Pixels {
-    (1.75 * window.rem_size()).max(px(34.))
+    let default_height = (1.75 * window.rem_size()).max(px(34.));
+    window
+        .notch_top_strip()
+        .map_or(default_height, |strip| strip.height)
 }
 
 #[cfg(target_os = "windows")]

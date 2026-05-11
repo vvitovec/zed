@@ -188,9 +188,66 @@ impl Render for PlatformTitleBar {
         let titlebar_color = self.title_bar_color(window, cx);
         let close_action = Box::new(workspace::CloseWindow);
         let children = mem::take(&mut self.children);
+        let notch_top_strip = window.notch_top_strip();
+        let has_notch_top_strip = notch_top_strip.is_some();
 
         let button_layout = self.effective_button_layout(&decorations, cx);
         let sidebar = self.sidebar_render_state(cx);
+        let title_bar_content = if let Some(strip) = notch_top_strip {
+            let mut children = children.into_iter();
+            let left_child = children.next();
+            let right_children = children.collect::<SmallVec<[AnyElement; 4]>>();
+
+            div()
+                .id(self.id.clone())
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_x_hidden()
+                .w_full()
+                .h_full()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .overflow_x_hidden()
+                        .min_w_0()
+                        .flex_none()
+                        .w(strip.left_width)
+                        .max_w(strip.left_width)
+                        .h_full()
+                        .pl_2()
+                        .when_some(left_child, |this, child| this.child(child)),
+                )
+                .child(div().flex_none().w(strip.notch_gap_width).h_full())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .overflow_x_hidden()
+                        .min_w_0()
+                        .flex_none()
+                        .w(strip.right_width)
+                        .max_w(strip.right_width)
+                        .h_full()
+                        .pr_1()
+                        .children(right_children),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id(self.id.clone())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .overflow_x_hidden()
+                .w_full()
+                .children(children)
+                .into_any_element()
+        };
 
         let title_bar = h_flex()
             .window_control_area(WindowControlArea::Drag)
@@ -240,7 +297,9 @@ impl Render for PlatformTitleBar {
             .map(|this| {
                 let show_left_controls = !(sidebar.open && sidebar.side == SidebarSide::Left);
 
-                if window.is_fullscreen() {
+                if has_notch_top_strip {
+                    this
+                } else if window.is_fullscreen() {
                     this.pl_2()
                 } else if self.platform_style == PlatformStyle::Mac && show_left_controls {
                     this.pl(px(TRAFFIC_LIGHT_PADDING))
@@ -280,17 +339,7 @@ impl Render for PlatformTitleBar {
             })
             .bg(titlebar_color)
             .content_stretch()
-            .child(
-                div()
-                    .id(self.id.clone())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .overflow_x_hidden()
-                    .w_full()
-                    .children(children),
-            )
+            .child(title_bar_content)
             .when(!window.is_fullscreen(), |title_bar| {
                 let show_right_controls = !(sidebar.open && sidebar.side == SidebarSide::Right);
 

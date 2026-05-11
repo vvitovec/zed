@@ -600,6 +600,19 @@ pub struct RequestFrameOptions {
     pub force_render: bool,
 }
 
+/// Geometry for a custom macOS fullscreen title strip around a display notch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotchTopStrip {
+    /// Height of the top strip reserved for title bar chrome.
+    pub height: Pixels,
+    /// Width of the usable strip area to the left of the notch.
+    pub left_width: Pixels,
+    /// Width of the physical notch gap that should stay empty.
+    pub notch_gap_width: Pixels,
+    /// Width of the usable strip area to the right of the notch.
+    pub right_width: Pixels,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -632,6 +645,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
+    fn notch_top_strip(&self) -> Option<NotchTopStrip> {
+        None
+    }
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
